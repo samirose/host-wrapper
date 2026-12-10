@@ -686,6 +686,33 @@ run_test_exit "Unknown allowlist option refused" 125 \
     "${HEADER}1:1,${#UNAME_BIN}:$UNAME_BIN," \
     "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$UNKNOWN_OPTION_ALLOWLIST"
 
+# An allowlist of one line, $1 bytes long: the uname entry padded by a comment.
+padded_allowlist() {
+    awk -v cmd="$UNAME_BIN" -v len="$1" 'BEGIN {
+        line = cmd " #"
+        while (length(line) < len) line = line "x"
+        print line
+    }'
+}
+padded_allowlist 8192 > ./longest_line_allowlist
+padded_allowlist 8193 > ./long_line_allowlist
+run_test "Allowlist line up to the limit" "./longest_line_allowlist: 1 entry, no problems found" "" \
+    "$LOCAL_HOST_WRAPPER" --check ./longest_line_allowlist
+run_test_exit "Allowlist line over the limit refused" 125 \
+    "Error: ./long_line_allowlist:1: line longer than 8192 bytes" \
+    "${HEADER}1:1,${#UNAME_BIN}:$UNAME_BIN," \
+    "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" ./long_line_allowlist
+
+awk -v cmd="$UNAME_BIN" 'BEGIN { for (i = 0; i < 256; i++) print cmd }' > ./full_allowlist
+run_test "Allowlist entries up to the limit" "./full_allowlist: 256 entries, no problems found" "" \
+    "$LOCAL_HOST_WRAPPER" --check ./full_allowlist
+cp ./full_allowlist ./overfull_allowlist
+echo "$UNAME_BIN" >> ./overfull_allowlist
+run_test_exit "Allowlist entries over the limit refused" 125 \
+    "Error: ./overfull_allowlist:257: more than 256 entries" \
+    "${HEADER}1:1,${#UNAME_BIN}:$UNAME_BIN," \
+    "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" ./overfull_allowlist
+
 # --check: the same two refusals, with no request and no audit log.
 ENTRY_COUNT=$(grep -cE '^[[:space:]]*[^[:space:]#]' "$ALLOWLIST")
 run_test "Check accepts a usable allowlist" \

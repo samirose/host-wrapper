@@ -143,6 +143,7 @@ There is a test script that test behaviour and key security features. The host-s
    - Entry and request are both resolved against that directory and then compared, so the string compared is the file executed. Nothing is looked up on `PATH`: an allowlist naming `/usr/bin/uname` permits `/usr/bin/uname`, and not `uname`.
    - Standard input redirection from proxy to host is blocked by default for all allowed commands unless explicitly overridden in the allowlist using the `+stdin` option.
    - An option the wrapper does not recognise is refused when the allowlist is read, so a misspelled `+stdin` is a diagnostic rather than an entry that silently grants nothing.
+   - An allowlist holds at most 256 entries, each line at most 8192 bytes. A list over either limit is refused when it is read.
 4. **Resilient Shell/Injection Prevention**: The wrapper bypasses the shell completely by invoking processes directly using `execv()`. There is no shell evaluation of arguments, preventing command-injection attacks.
 5. **Audit Logging**: Every attempt, `ALLOWED` or `DENIED`, is recorded on the host:
 

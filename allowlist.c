@@ -45,6 +45,10 @@ static char* resolve_command(const char *path, const char *workspace, const char
     return resolved;
 }
 
+// Twice Linux's PATH_MAX: the longest path, then its options and a comment.
+#define MAX_ALLOWLIST_LINE 8192
+#define MAX_ALLOWLIST_ENTRIES 256
+
 typedef struct {
     char *path;
     int has_stdin;
@@ -132,10 +136,18 @@ static int load_allowlist(FILE *fp, const char *path, const char *workspace,
     list->entries = NULL;
     list->count = 0;
 
-    while (getline(&line, &linecap, fp) > 0) {
+    ssize_t n;
+    while ((n = getline(&line, &linecap, fp)) > 0) {
         AllowlistEntry entry;
         const char *bad_option;
         lineno++;
+        if (line[n - 1] == '\n') n--;
+        if (n > MAX_ALLOWLIST_LINE) {
+            log_error("Error: %s:%d: line longer than %d bytes\n", path, lineno,
+                      MAX_ALLOWLIST_LINE);
+            bad = 1;
+            continue;
+        }
         char *cmd_token = allowlist_entry(line, &entry, &bad_option);
         if (!cmd_token) continue;
 
@@ -158,6 +170,13 @@ static int load_allowlist(FILE *fp, const char *path, const char *workspace,
             continue;
         }
 
+        if (list->count == MAX_ALLOWLIST_ENTRIES) {
+            log_error("Error: %s:%d: more than %d entries\n", path, lineno,
+                      MAX_ALLOWLIST_ENTRIES);
+            free(resolved);
+            bad = 1;
+            continue;
+        }
         if (list->count == capacity) {
             size_t grown = capacity ? capacity * 2 : 16;
             AllowlistEntry *entries = realloc(list->entries,
