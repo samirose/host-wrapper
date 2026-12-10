@@ -57,7 +57,8 @@ The target's `TERM` is the value of `term` when its allowlist entry carries
 
 ### Limits
 
-A netstring carries at most 65536 bytes.
+A netstring carries at most 65536 bytes, and the arguments at most 1048576
+bytes in total.
 
 ## Response
 

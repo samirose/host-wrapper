@@ -501,6 +501,28 @@ echo "$MISSING_BIN" >> "$ALLOWLIST"
 run_test_exit "Exec failure exits 127" 127 "execv: No such file or directory" "" "$LOCAL_HOST_PROXY" "$MISSING_BIN"
 assert_equals "Exec failure reported once" "$(grep -c 'execv:' "$CAPTURE_ERR")" "1"
 
+# A request whose arguments total 1 MiB plus $1 bytes, in netstrings of at most
+# 64 KiB, naming the missing tool so that one within the limit fails at exec.
+total_args_request() {
+    awk -v hdr="$HEADER" -v cmd="$MISSING_BIN" -v extra="$1" 'BEGIN {
+        chunk = "x"
+        while (length(chunk) < 65536) chunk = chunk chunk
+        fill = 1048576 - length(cmd) + extra
+        argc = 1 + int((fill + 65535) / 65536)
+        printf "%s%d:%d,%d:%s,", hdr, length(argc), argc, length(cmd), cmd
+        for (; fill > 0; fill -= n) {
+            n = fill < 65536 ? fill : 65536
+            printf "%d:%s,", n, substr(chunk, 1, n)
+        }
+    }'
+}
+total_args_request 0 > ./args-at-limit
+total_args_request 1 > ./args-over-limit
+_run_test_base "Arguments up to the total limit" 127 out "2execv: No such file or directory" "" \
+    "$SH_BIN" -c 'exec "$@" < "$0"' ./args-at-limit "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+run_test_exit "Arguments over the total limit" 125 "Error: Arguments too long (over 1048576 bytes in total)" "" \
+    "$SH_BIN" -c 'exec "$@" < "$0"' ./args-over-limit "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+
 run_test_exit "Signal exits 128+n" 143 "" "" "$LOCAL_HOST_PROXY" "$SH_BIN" -c 'kill -TERM $$'
 
 # A shell ignoring a signal it inherited ignored cannot catch it, so this shows

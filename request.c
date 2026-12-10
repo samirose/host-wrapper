@@ -1,5 +1,7 @@
 #define MAX_ARGS 1024
 #define MAX_ARG_LEN 65536
+// macOS's ARG_MAX, the smallest among the hosts: execv refuses a larger argv.
+#define MAX_ARGV_BYTES 1048576
 
 /**
  * Reads from buf when it is set, from fd otherwise.
@@ -40,10 +42,10 @@ static int get_next_byte(ParserContext *ctx) {
 }
 
 /**
- * Returns the next netstring's data, malloc'd and NUL-terminated, with its
- * length in *out_len. Returns NULL having reported why.
+ * Parses the next netstring's length and the colon after it. Returns the
+ * length, at most MAX_ARG_LEN, or -1 having reported why.
  */
-static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
+static long parse_netstring_length(ParserContext *ctx) {
     char len_buf[16];
     int i = 0;
     int c;
@@ -53,19 +55,19 @@ static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
             len_buf[i++] = (char)c;
         } else {
             log_error("Error: Netstring length too long\n");
-            return NULL;
+            return -1;
         }
     }
     len_buf[i] = '\0';
 
     if (c != ':') {
         log_error("Error: Malformed netstring (expected ':')\n");
-        return NULL;
+        return -1;
     }
 
     if (i > 1 && len_buf[0] == '0') {
         log_error("Error: Netstring length has a leading zero\n");
-        return NULL;
+        return -1;
     }
 
     char *endptr;
@@ -74,15 +76,21 @@ static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
 
     if (errno == ERANGE || endptr == len_buf || *endptr != '\0') {
         log_error("Error: Invalid netstring length format\n");
-        return NULL;
+        return -1;
     }
 
-    size_t len = (size_t)parsed_len;
-    if (len > MAX_ARG_LEN) {
-        log_error("Error: Argument too long (%zu bytes)\n", len);
-        return NULL;
+    if (parsed_len > MAX_ARG_LEN) {
+        log_error("Error: Argument too long (%llu bytes)\n", parsed_len);
+        return -1;
     }
+    return (long)parsed_len;
+}
 
+/**
+ * Reads a netstring's len bytes of data and the comma after them. Returns the
+ * data, malloc'd and NUL-terminated, or NULL having reported why.
+ */
+static char* parse_netstring_data(ParserContext *ctx, size_t len) {
     char *data = malloc(len + 1);
     if (!data) {
         log_error("malloc: %s\n", strerror(errno));
@@ -90,7 +98,7 @@ static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
     }
 
     for (size_t j = 0; j < len; j++) {
-        c = get_next_byte(ctx);
+        int c = get_next_byte(ctx);
         if (c < 0) {
             log_error("Error: Unexpected EOF or error in netstring data\n");
             free(data);
@@ -105,8 +113,18 @@ static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
         free(data);
         return NULL;
     }
+    return data;
+}
 
-    if (out_len) *out_len = len;
+/**
+ * Returns the next netstring's data, malloc'd and NUL-terminated, with its
+ * length in *out_len. Returns NULL having reported why.
+ */
+static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
+    long len = parse_netstring_length(ctx);
+    if (len == -1) return NULL;
+    char *data = parse_netstring_data(ctx, (size_t)len);
+    if (data && out_len) *out_len = (size_t)len;
     return data;
 }
 
@@ -261,8 +279,15 @@ static char** parse_target_args(ParserContext *ctx, int *out_argc) {
         goto cleanup;
     }
 
+    size_t total = 0;
     for (int i = 0; i < target_argc; i++) {
-        target_argv[i] = parse_netstring(ctx, NULL);
+        long len = parse_netstring_length(ctx);
+        if (len != -1 && (total += (size_t)len) > MAX_ARGV_BYTES) {
+            log_error("Error: Arguments too long (over %d bytes in total)\n",
+                      MAX_ARGV_BYTES);
+            len = -1;
+        }
+        if (len != -1) target_argv[i] = parse_netstring_data(ctx, (size_t)len);
         if (!target_argv[i]) {
             free_target_args(target_argv, i);
             target_argv = NULL;
