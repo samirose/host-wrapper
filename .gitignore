@@ -37,3 +37,5 @@ build/
 # Compiled test helpers
 tests/winsize-probe
 tests/run-on-pty
+tests/arena-probe
+tests/str-probe

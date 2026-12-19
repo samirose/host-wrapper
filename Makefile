@@ -10,10 +10,10 @@ LINUX_TEST_IMAGE = ghcr.io/nixos/nix
 # glibc older than 2.34 needs LDLIBS=-lutil for openpty.
 LDLIBS =
 
-TEST_HELPERS = tests/winsize-probe tests/run-on-pty
+TEST_HELPERS = tests/winsize-probe tests/run-on-pty tests/arena-probe tests/str-probe
 
 # Modules for the host-wrapper unity build.
-WRAPPER_MODULES = output.c protocol.h request.c audit.c allowlist.c execute.c wrapper.c
+WRAPPER_MODULES = output.c affirm.h arena.c str.c protocol.h request.c audit.c allowlist.c execute.c wrapper.c
 
 # Modules for the host-proxy unity build.
 PROXY_MODULES = output.c protocol.h
@@ -47,6 +47,12 @@ tests/winsize-probe: tests/winsize-probe.c
 
 tests/run-on-pty: tests/run-on-pty.c
 	$(CC) $(CFLAGS) -o $@ tests/run-on-pty.c $(LDLIBS)
+
+tests/arena-probe: tests/arena-probe.c affirm.h arena.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ tests/arena-probe.c
+
+tests/str-probe: tests/str-probe.c affirm.h str.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ tests/str-probe.c
 
 test: host-wrapper-test host-proxy-test $(TEST_HELPERS)
 	HOST_WRAPPER=./host-wrapper-test HOST_PROXY=./host-proxy-test ./test.sh

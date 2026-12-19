@@ -3,6 +3,11 @@
 // macOS's ARG_MAX, the smallest among the hosts: execv refuses a larger argv.
 #define MAX_ARGV_BYTES 1048576
 
+// The most a request allocates at once: argv, then each argument and its NUL.
+// The header's netstrings come and go before them, one at a time.
+#define REQUEST_ARENA_SIZE \
+    ((MAX_ARGS + 1) * (sizeof(char *) + 1 + ARENA_OVERHEAD) + MAX_ARGV_BYTES)
+
 /**
  * Reads from buf when it is set, from fd otherwise.
  */
@@ -14,7 +19,7 @@ typedef struct {
 } ParserContext;
 
 typedef struct {
-    int tty;
+    unsigned tty; // TTY_ bits.
     int cols;
     int rows;
     char name[MAX_TERM_LEN + 1]; // TERM, empty when the client sent none.
@@ -42,168 +47,158 @@ static int get_next_byte(ParserContext *ctx) {
 }
 
 /**
- * Parses the next netstring's length and the colon after it. Returns the
- * length, at most MAX_ARG_LEN, or -1 having reported why.
+ * Parses the next netstring's length and the colon after it. Returns 0 with
+ * the length, at most MAX_ARG_LEN, in *out, or -1 having reported why.
  */
-static long parse_netstring_length(ParserContext *ctx) {
-    char len_buf[16];
-    int i = 0;
+static int parse_netstring_length(ParserContext *ctx, size_t *out) {
+    size_t len = 0;
+    int digits = 0;
     int c;
 
     while ((c = get_next_byte(ctx)) >= 0 && isdigit(c)) {
-        if (i < (int)sizeof(len_buf) - 1) {
-            len_buf[i++] = (char)c;
-        } else {
-            log_error("Error: Netstring length too long\n");
+        if (digits > 0 && len == 0) {
+            log_error("Error: Netstring length has a leading zero\n");
             return -1;
         }
+        len = len * 10 + (size_t)(c - '0');
+        if (len > MAX_ARG_LEN) {
+            log_error("Error: Netstring too long (over %d bytes)\n", MAX_ARG_LEN);
+            return -1;
+        }
+        digits++;
     }
-    len_buf[i] = '\0';
 
     if (c != ':') {
         log_error("Error: Malformed netstring (expected ':')\n");
         return -1;
     }
-
-    if (i > 1 && len_buf[0] == '0') {
-        log_error("Error: Netstring length has a leading zero\n");
+    if (digits == 0) {
+        log_error("Error: Malformed netstring (no length)\n");
         return -1;
     }
-
-    char *endptr;
-    errno = 0;
-    unsigned long long parsed_len = strtoull(len_buf, &endptr, 10);
-
-    if (errno == ERANGE || endptr == len_buf || *endptr != '\0') {
-        log_error("Error: Invalid netstring length format\n");
-        return -1;
-    }
-
-    if (parsed_len > MAX_ARG_LEN) {
-        log_error("Error: Argument too long (%llu bytes)\n", parsed_len);
-        return -1;
-    }
-    return (long)parsed_len;
+    *out = len;
+    return 0;
 }
 
 /**
- * Reads a netstring's len bytes of data, none of them NUL, and the comma after
- * them. Returns the data, malloc'd and NUL-terminated, or NULL having reported
- * why.
+ * Reads a netstring's len bytes of data, none of them NUL, into data, and the
+ * comma after them. Returns 0, or -1 having reported why.
  */
-static char* parse_netstring_data(ParserContext *ctx, size_t len) {
-    char *data = malloc(len + 1);
-    if (!data) {
-        log_error("malloc: %s\n", strerror(errno));
-        return NULL;
-    }
-
-    for (size_t j = 0; j < len; j++) {
+static int read_netstring_data(ParserContext *ctx, char *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
         int c = get_next_byte(ctx);
         if (c < 0) {
             log_error("Error: Unexpected EOF or error in netstring data\n");
-            free(data);
-            return NULL;
+            return -1;
         }
-        // A C string would end here, hiding the bytes after it.
+        // The argument execv gets would end here, hiding the bytes after it.
         if (c == '\0') {
             log_error("Error: Netstring contains a NUL byte\n");
-            free(data);
-            return NULL;
+            return -1;
         }
-        data[j] = (char)c;
+        data[i] = (char)c;
     }
-    data[len] = '\0';
 
     if (get_next_byte(ctx) != ',') {
         log_error("Error: Malformed netstring (expected ',')\n");
-        free(data);
-        return NULL;
+        return -1;
     }
-    return data;
+    return 0;
 }
 
 /**
- * Returns the next netstring's data, malloc'd and NUL-terminated, or NULL
- * having reported why.
+ * Parses the next netstring. Returns 0 with its data, allocated from arena, in
+ * *out, or -1 having reported why.
  */
-static char* parse_netstring(ParserContext *ctx) {
-    long len = parse_netstring_length(ctx);
-    if (len == -1) return NULL;
-    return parse_netstring_data(ctx, (size_t)len);
+static int parse_netstring(ParserContext *ctx, Arena *arena, Str *out) {
+    size_t len;
+    if (parse_netstring_length(ctx, &len) == -1) return -1;
+    char *data = new(arena, len, char);
+    if (read_netstring_data(ctx, data, len) == -1) return -1;
+    *out = (Str){ data, len };
+    return 0;
 }
 
 /**
- * Parses decimal digits without a leading zero, 1 to max, which is at most
- * INT_MAX / 10 - 1. Returns the value, or -1.
+ * Parses decimal digits without a leading zero, 1 to max. Returns 0 with the
+ * value in *out, or -1.
  */
-static int parse_positive(const char *value, int max) {
+static int parse_positive(Str value, int max, int *out) {
+    affirm(max < INT_MAX / 10);
     int n = 0;
-    if (*value == '\0' || *value == '0') return -1;
-    for (const char *p = value; *p; p++) {
-        if (!isdigit((unsigned char)*p)) return -1;
-        n = n * 10 + (*p - '0');
+    if (value.len == 0 || value.data[0] == '0') return -1;
+    for (size_t i = 0; i < value.len; i++) {
+        if (!isdigit((unsigned char)value.data[i])) return -1;
+        n = n * 10 + (value.data[i] - '0');
         if (n > max) return -1;
     }
-    return n;
-}
-
-static int parse_dimension(const char *value) {
-    return parse_positive(value, MAX_DIMENSION);
+    *out = n;
+    return 0;
 }
 
 /**
- * Parses a set of TTY_ bits: one digit, 0 to 7. Returns the value, or -1.
+ * Parses a set of TTY_ bits: one digit, 0 to 7. Returns 0 with the set in
+ * *out, or -1.
  */
-static int parse_tty(const char *value) {
-    if (value[0] < '0' || value[0] > '7' || value[1] != '\0') return -1;
-    return value[0] - '0';
+static int parse_tty(Str value, unsigned *out) {
+    if (value.len != 1 || value.data[0] < '0' || value.data[0] > '7') return -1;
+    *out = (unsigned)(value.data[0] - '0');
+    return 0;
+}
+
+/**
+ * Parses a TERM into buf, NUL-terminated. buf must have room for the longest
+ * TERM and its NUL. Returns 0, or -1.
+ */
+static int parse_term(Str value, Str buf) {
+    affirm(buf.len > MAX_TERM_LEN);
+    if (!valid_term(value.data, value.len)) return -1;
+    Str name = str_copy(buf, value);
+    buf.data[name.len] = '\0';
+    return 0;
 }
 
 /**
  * Applies one key=value header option to term, recording its key in seen.
- * Returns 0, or -1 on failure, having reported why.
+ * Returns 0, or -1 having reported why, with term's value for the key
+ * unspecified.
  */
-static int apply_option(char *option, Terminal *term, unsigned *seen) {
-    char *value = strchr(option, '=');
-    if (!value) {
+static int apply_option(Str option, Terminal *term, unsigned *seen) {
+    StrCut pair = str_cut(option, '=');
+    if (!pair.found) {
         log_error("Error: Malformed header option\n");
         return -1;
     }
-    *value++ = '\0';
+    Str key = pair.head;
+    Str value = pair.tail;
 
-    unsigned key;
-    int *field = NULL;
-    int (*parse)(const char *) = NULL;
-    if (strcmp(option, "tty") == 0) {
-        key = 1;
-        field = &term->tty;
-        parse = parse_tty;
-    } else if (strcmp(option, "cols") == 0) {
-        key = 2;
-        field = &term->cols;
-        parse = parse_dimension;
-    } else if (strcmp(option, "rows") == 0) {
-        key = 4;
-        field = &term->rows;
-        parse = parse_dimension;
-    } else if (strcmp(option, "term") == 0) {
-        key = 8;
+    unsigned bit;
+    int parsed;
+    if (str_equal(key, S("tty"))) {
+        bit = 1;
+        parsed = parse_tty(value, &term->tty);
+    } else if (str_equal(key, S("cols"))) {
+        bit = 2;
+        parsed = parse_positive(value, MAX_DIMENSION, &term->cols);
+    } else if (str_equal(key, S("rows"))) {
+        bit = 4;
+        parsed = parse_positive(value, MAX_DIMENSION, &term->rows);
+    } else if (str_equal(key, S("term"))) {
+        bit = 8;
+        parsed = parse_term(value, (Str){ term->name, sizeof(term->name) });
     } else {
-        log_error("Error: Unknown header option '%s'\n", option);
+        log_error("Error: Unknown header option '%.*s'\n", STR_ARGS(key));
         return -1;
     }
-    if (*seen & key) {
-        log_error("Error: Repeated header option '%s'\n", option);
+    if (*seen & bit) {
+        log_error("Error: Repeated header option '%.*s'\n", STR_ARGS(key));
         return -1;
     }
-    int valid = field ? (*field = parse(value)) != -1 : valid_term(value);
-    if (!valid) {
-        log_error("Error: Invalid header option '%s=%s'\n", option, value);
+    if (parsed == -1) {
+        log_error("Error: Invalid header option '%.*s'\n", STR_ARGS(option));
         return -1;
     }
-    if (!field) strcpy(term->name, value);
-    *seen |= key;
+    *seen |= bit;
     return 0;
 }
 
@@ -213,88 +208,58 @@ static int apply_option(char *option, Terminal *term, unsigned *seen) {
  * may repeat, so the header cannot carry anything this wrapper would ignore.
  * Returns 0, or -1 on failure, having reported why.
  */
-static int parse_header(ParserContext *ctx, Terminal *term) {
-    term->tty = 0;
-    term->cols = 80;
-    term->rows = 24;
-    term->name[0] = '\0';
+static int parse_header(ParserContext *ctx, Arena arena, Terminal *term) {
+    *term = (Terminal){ .cols = 80, .rows = 24 };
 
-    char *magic = parse_netstring(ctx);
-    if (!magic) return -1;
-    int matches = strcmp(magic, PROTOCOL_MAGIC) == 0;
-    free(magic);
-    if (!matches) {
+    Arena scratch = arena;
+    Str magic;
+    if (parse_netstring(ctx, &scratch, &magic) == -1) return -1;
+    if (!str_equal(magic, S(PROTOCOL_MAGIC))) {
         log_error("Error: protocol version mismatch: rebuild host-proxy\n");
         return -1;
     }
 
     unsigned seen = 0;
     for (;;) {
-        char *option = parse_netstring(ctx);
-        if (!option) return -1;
-        if (*option == '\0') {
-            free(option);
-            return 0;
-        }
-
-        int applied = apply_option(option, term, &seen);
-        free(option);
-        if (applied == -1) return -1;
+        scratch = arena;
+        Str option;
+        if (parse_netstring(ctx, &scratch, &option) == -1) return -1;
+        if (option.len == 0) return 0;
+        if (apply_option(option, term, &seen) == -1) return -1;
     }
-}
-
-static void free_target_args(char **argv, int argc) {
-    if (!argv) return;
-    for (int i = 0; i < argc; i++) {
-        if (argv[i]) free(argv[i]);
-    }
-    free(argv);
 }
 
 /**
  * Parses the argument count and the arguments following the header. Returns a
- * NULL-terminated argv, or NULL having reported why.
+ * NULL-terminated argv, allocated from arena, with its count in *out_argc, or
+ * NULL having reported why.
  */
-static char** parse_target_args(ParserContext *ctx, int *out_argc) {
-    char *argc_str = NULL;
-    char **target_argv = NULL;
-    int target_argc = 0;
-
-    argc_str = parse_netstring(ctx);
-    if (!argc_str) return NULL;
-
-    target_argc = parse_positive(argc_str, MAX_ARGS);
-    if (target_argc == -1) {
-        log_error("Error: Invalid target argc (%s)\n", argc_str);
-        goto cleanup;
+static char** parse_target_args(ParserContext *ctx, Arena *arena, int *out_argc) {
+    Arena scratch = *arena;
+    Str count;
+    int argc;
+    if (parse_netstring(ctx, &scratch, &count) == -1) return NULL;
+    if (parse_positive(count, MAX_ARGS, &argc) == -1) {
+        log_error("Error: Invalid target argc (%.*s)\n", STR_ARGS(count));
+        return NULL;
     }
 
-    target_argv = calloc((size_t)target_argc + 1, sizeof(char *));
-    if (!target_argv) {
-        log_error("calloc: %s\n", strerror(errno));
-        goto cleanup;
-    }
-
+    char **argv = new(arena, (size_t)argc + 1, char *);
     size_t total = 0;
-    for (int i = 0; i < target_argc; i++) {
-        long len = parse_netstring_length(ctx);
-        if (len != -1 && (total += (size_t)len) > MAX_ARGV_BYTES) {
+    for (int i = 0; i < argc; i++) {
+        size_t len;
+        if (parse_netstring_length(ctx, &len) == -1) return NULL;
+        total += len;
+        if (total > MAX_ARGV_BYTES) {
             log_error("Error: Arguments too long (over %d bytes in total)\n",
                       MAX_ARGV_BYTES);
-            len = -1;
+            return NULL;
         }
-        if (len != -1) target_argv[i] = parse_netstring_data(ctx, (size_t)len);
-        if (!target_argv[i]) {
-            free_target_args(target_argv, i);
-            target_argv = NULL;
-            goto cleanup;
-        }
+        // execv takes C strings: the byte past the data stays zero.
+        argv[i] = new(arena, len + 1, char);
+        if (read_netstring_data(ctx, argv[i], len) == -1) return NULL;
     }
-    target_argv[target_argc] = NULL;
 
-    if (out_argc) *out_argc = target_argc;
-
-cleanup:
-    free(argc_str);
-    return target_argv;
+    *out_argc = argc;
+    return argv;
 }

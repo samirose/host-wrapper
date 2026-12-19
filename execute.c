@@ -147,7 +147,7 @@ static long long now_ms(void) {
  * when signal n killed it, or 125 having reported why.
  */
 static int execute_command(const char *exec_path, char **target_argv,
-                           Terminal term, int has_stdin, int on_pty) {
+                           Terminal term, int has_stdin, unsigned on_pty) {
     int ret = EXIT_INTERNAL_ERROR;
     int pty_read = -1, pty_write = -1;
     int out_read = -1, out_write = -1;

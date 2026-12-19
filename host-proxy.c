@@ -265,13 +265,13 @@ static int send_request(int fd, int argc, char *argv[]) {
     // Input piped into a command leaves the terminal on stdout, so all three
     // descriptors are tried.
     struct winsize ws;
-    int tty = 0;
+    unsigned tty = 0;
     int sized = 0;
     int cols = 80;
     int rows = 24;
     static const struct {
         int fd;
-        int bit;
+        unsigned bit;
     } probe[] = {
         { STDIN_FILENO, TTY_STDIN },
         { STDOUT_FILENO, TTY_STDOUT },
@@ -291,7 +291,7 @@ static int send_request(int fd, int argc, char *argv[]) {
     char cols_opt[32];
     char rows_opt[32];
     char term_opt[sizeof("term=") + MAX_TERM_LEN];
-    snprintf(tty_opt, sizeof(tty_opt), "tty=%d", tty);
+    snprintf(tty_opt, sizeof(tty_opt), "tty=%u", tty);
     snprintf(cols_opt, sizeof(cols_opt), "cols=%d", cols);
     snprintf(rows_opt, sizeof(rows_opt), "rows=%d", rows);
     // The magic, the options, and the empty netstring that ends them.
@@ -299,7 +299,7 @@ static int send_request(int fd, int argc, char *argv[]) {
     size_t count = 4;
     const char *client_term = getenv("TERM");
     // host-wrapper refuses a whole request over an invalid TERM.
-    if (client_term && valid_term(client_term)) {
+    if (client_term && valid_term(client_term, strlen(client_term))) {
         snprintf(term_opt, sizeof(term_opt), "term=%s", client_term);
         header[count++] = term_opt;
     }

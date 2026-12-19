@@ -26,14 +26,14 @@
 #define MAX_FRAME (65536 + 1)
 
 /**
- * Returns 1 when value can cross the protocol as TERM: 1 to MAX_TERM_LEN
- * letters, digits, dots, underscores or hyphens. Returns 0 otherwise.
+ * Returns 1 when value, of len bytes, can cross the protocol as TERM: 1 to
+ * MAX_TERM_LEN letters, digits, dots, underscores or hyphens. Returns 0
+ * otherwise.
  */
-static int valid_term(const char *value) {
-    size_t n = 0;
-    for (; value[n]; n++) {
-        if (n == MAX_TERM_LEN) return 0;
-        if (!isalnum((unsigned char)value[n]) && !strchr("._-", value[n])) return 0;
+static int valid_term(const char *value, size_t len) {
+    if (len == 0 || len > MAX_TERM_LEN) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!isalnum((unsigned char)value[i]) && !memchr("._-", value[i], 3)) return 0;
     }
-    return n > 0;
+    return 1;
 }

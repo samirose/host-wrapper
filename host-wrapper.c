@@ -45,6 +45,9 @@
 #include <stdarg.h>
 
 #include "output.c"
+#include "affirm.h"
+#include "arena.c"
+#include "str.c"
 #include "protocol.h"
 #include "request.c"
 #include "audit.c"
@@ -147,6 +150,15 @@ static int serve(int argc, char *argv[]) {
         return EXIT_INTERNAL_ERROR;
     }
 
+    char *arena_mem = malloc(REQUEST_ARENA_SIZE);
+    if (!arena_mem) {
+        log_error("malloc: %s\n", strerror(errno));
+        close(audit_fd);
+        free_allowlist(&allowlist);
+        free(workspace);
+        return EXIT_INTERNAL_ERROR;
+    }
+
     ParserContext ctx = { .fd = STDIN_FILENO, .buf = NULL, .size = 0, .pos = 0 };
     // Settled before a request is read: the trail says which key the host is
     // serving and which peer asked, neither of which the guest chooses.
@@ -154,7 +166,9 @@ static int serve(int argc, char *argv[]) {
     audit_client(client, sizeof(client));
     AuditLog audit = { .fd = audit_fd, .label = label, .client = client };
 
-    int ret = run_wrapper(&ctx, &allowlist, &audit, workspace);
+    Arena arena = arena_new(arena_mem, REQUEST_ARENA_SIZE);
+    int ret = run_wrapper(&ctx, arena, &allowlist, &audit, workspace);
+    free(arena_mem);
     close(audit_fd);
     free_allowlist(&allowlist);
     free(workspace);

@@ -16,6 +16,9 @@
 
 // host-wrapper.c without main, and without execute.c: the fuzzer runs nothing.
 #include "output.c"
+#include "affirm.h"
+#include "arena.c"
+#include "str.c"
 #include "protocol.h"
 #include "request.c"
 #include "audit.c"
@@ -23,6 +26,8 @@
 #include "wrapper.c"
 
 static AuditLog audit = { .fd = -1, .label = "fuzz", .client = "-" };
+
+static Arena arena;
 
 static char uname_path[] = "/usr/bin/uname";
 static AllowlistEntry uname_entry = { .path = uname_path };
@@ -32,6 +37,9 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     (void)argc; (void)argv;
     audit.fd = open("/dev/null", O_WRONLY);
     if (audit.fd == -1) abort();
+    char *arena_mem = malloc(REQUEST_ARENA_SIZE);
+    if (!arena_mem) abort();
+    arena = arena_new(arena_mem, REQUEST_ARENA_SIZE);
     return 0;
 }
 
@@ -70,7 +78,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
         .pos = 0
     };
 
-    run_wrapper(&ctx, allowlist, &audit, "/dummy/path");
+    run_wrapper(&ctx, arena, allowlist, &audit, "/dummy/path");
 
     free_allowlist(&loaded);
     return 0;

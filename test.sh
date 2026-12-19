@@ -13,7 +13,7 @@ cp "$HOST_PROXY" "$TEST_DIR/host-proxy"
 cp "$HOST_WRAPPER" "$TEST_DIR/host-wrapper"
 
 TEST_HELPER_DIR="${TEST_HELPER_DIR:-$(dirname "$0")/tests}"
-for helper in winsize-probe run-on-pty; do
+for helper in winsize-probe run-on-pty arena-probe str-probe; do
     if [ ! -x "$TEST_HELPER_DIR/$helper" ]; then
         echo "Error: $TEST_HELPER_DIR/$helper is missing. Run 'make test'." >&2
         exit 1
@@ -179,6 +179,16 @@ run_test_exit() {
     _run_test_base "$_name" "$_code" err "$@"
 }
 
+run_test "Arena memory is zeroed when reused" "zeroed" "" ./arena-probe reuse
+./arena-probe overflow > "$CAPTURE_OUT" 2> "$CAPTURE_ERR"
+assert_contains "ASan reports running off an arena allocation" "$(cat "$CAPTURE_ERR")" "use-after-poison"
+run_test_exit "An exhausted arena aborts" 134 "" "" ./arena-probe exhaust
+
+run_test "Str equality, empty strings included" "ok" "" ./str-probe equal
+run_test "Str cut at the edges and without a separator" "ok" "" ./str-probe cut
+run_test "Str copy of an empty string and to the brim" "ok" "" ./str-probe copy
+run_test_exit "A Str copy that does not fit aborts" 134 "" "" ./str-probe overflow
+
 run_test "Basic execution (uname)" "$UNAME_OUT" "" "$LOCAL_HOST_PROXY" "$UNAME_BIN"
 
 run_test "Spaces in args" "[hello space]" "" "$LOCAL_HOST_PROXY" "$PRINTF_BIN" "[%s]\n" "hello space"
@@ -194,9 +204,11 @@ run_test_exit "Exit code propagation" 1 "" "" "$LOCAL_HOST_PROXY" "$FALSE_BIN"
 
 run_test_exit "Malformed header" 125 "Error: Malformed netstring" "malformed" "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
-run_test_exit "Header too long limit" 125 "Error: Argument too long (999999 bytes)" "999999:toobig," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+run_test_exit "Header too long limit" 125 "Error: Netstring too long (over 65536 bytes)" "999999:toobig," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
-run_test_exit "Header digits overflow" 125 "Error: Netstring length too long" "12345678901234567890:toobig," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+run_test_exit "Header digits overflow" 125 "Error: Netstring too long (over 65536 bytes)" "12345678901234567890:toobig," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+
+run_test_exit "Missing length" 125 "Error: Malformed netstring (no length)" ":HW1," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
 # A length has one spelling; "03:HW1," is not "3:HW1,". An
 # empty netstring is still "0:,".
@@ -519,24 +531,29 @@ run_test_exit "Exec failure exits 127" 127 "execv: No such file or directory" ""
 assert_equals "Exec failure reported once" "$(grep -c 'execv:' "$CAPTURE_ERR")" "1"
 
 # A request whose arguments total 1 MiB plus $1 bytes, in netstrings of at most
-# 64 KiB, naming the missing tool so that one within the limit fails at exec.
+# $2 bytes, naming the missing tool so that one within the limit fails at exec.
 total_args_request() {
-    awk -v hdr="$HEADER" -v cmd="$MISSING_BIN" -v extra="$1" 'BEGIN {
+    awk -v hdr="$HEADER" -v cmd="$MISSING_BIN" -v extra="$1" -v max="$2" 'BEGIN {
         chunk = "x"
         while (length(chunk) < 65536) chunk = chunk chunk
         fill = 1048576 - length(cmd) + extra
-        argc = 1 + int((fill + 65535) / 65536)
+        argc = 1 + int((fill + max - 1) / max)
         printf "%s%d:%d,%d:%s,", hdr, length(argc), argc, length(cmd), cmd
         for (; fill > 0; fill -= n) {
-            n = fill < 65536 ? fill : 65536
+            n = fill < max ? fill : max
             printf "%d:%s,", n, substr(chunk, 1, n)
         }
     }'
 }
-total_args_request 0 > ./args-at-limit
-total_args_request 1 > ./args-over-limit
+total_args_request 0 65536 > ./args-at-limit
+total_args_request 1 65536 > ./args-over-limit
+# The command and 1023 more.
+total_args_request 0 1025 > ./args-at-both-limits
 _run_test_base "Arguments up to the total limit" 127 out "2execv: No such file or directory" "" \
     "$SH_BIN" -c 'exec "$@" < "$0"' ./args-at-limit "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+_run_test_base "Arguments up to the total and count limits" 127 out "2execv: No such file or directory" "" \
+    "$SH_BIN" -c 'exec "$@" < "$0"' ./args-at-both-limits "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+assert_contains "The request at both limits has 1024 arguments" "$(head -c 60 ./args-at-both-limits)" "${HEADER}4:1024,"
 run_test_exit "Arguments over the total limit" 125 "Error: Arguments too long (over 1048576 bytes in total)" "" \
     "$SH_BIN" -c 'exec "$@" < "$0"' ./args-over-limit "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 

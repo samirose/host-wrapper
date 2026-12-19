@@ -1,13 +1,17 @@
-static int run_wrapper(ParserContext *ctx, const Allowlist *allowlist,
-                       const AuditLog *audit, const char *workspace) {
+/**
+ * Serves one request, allocated from arena, which holds REQUEST_ARENA_SIZE
+ * bytes. Returns the target's exit status, or 125 or 126 having reported why.
+ */
+static int run_wrapper(ParserContext *ctx, Arena arena,
+                       const Allowlist *allowlist, const AuditLog *audit,
+                       const char *workspace) {
     int ret = EXIT_INTERNAL_ERROR;
-    char **target_argv = NULL;
     char *exec_path = NULL;
     int target_argc = 0;
 
     Terminal term;
-    if (parse_header(ctx, &term) == -1) return EXIT_INTERNAL_ERROR;
-    target_argv = parse_target_args(ctx, &target_argc);
+    if (parse_header(ctx, arena, &term) == -1) return EXIT_INTERNAL_ERROR;
+    char **target_argv = parse_target_args(ctx, &arena, &target_argc);
     if (!target_argv) return EXIT_INTERNAL_ERROR;
 
     const char *why;
@@ -50,7 +54,7 @@ static int run_wrapper(ParserContext *ctx, const Allowlist *allowlist,
         goto cleanup;
     }
 
-    int on_pty = entry->has_pty ? term.tty & (TTY_STDOUT | TTY_STDERR) : 0;
+    unsigned on_pty = entry->has_pty ? term.tty & (TTY_STDOUT | TTY_STDERR) : 0;
     ret = execute_command(exec_path, target_argv, term, entry->has_stdin,
                           on_pty);
 #else
@@ -61,6 +65,5 @@ static int run_wrapper(ParserContext *ctx, const Allowlist *allowlist,
 
 cleanup:
     free(exec_path);
-    free_target_args(target_argv, target_argc);
     return ret;
 }
