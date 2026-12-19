@@ -23,6 +23,8 @@ bytes:
 <stdin bytes>   until EOF
 ```
 
+A netstring containing a NUL byte refuses the request.
+
 host-wrapper reads the header byte by byte and stops at its end, so the target
 inherits the rest of stdin unread.
 
@@ -41,7 +43,7 @@ format, is refused with `protocol version mismatch: rebuild host-proxy`.
 | `term` | `TERM`, 1–64 letters, digits, `.`, `_` or `-`            | none    |
 
 Every option is optional. A key the wrapper does not know, a key given twice,
-an option without `=` or containing a NUL byte, and a value the table does not
+an option without `=`, and a value the table does not
 allow or with a leading zero each refuse the request. host-proxy always sends
 `tty`, with the bit of each of its stdin, stdout and stderr that is a terminal,
 and the size of the first that reports one, each dimension capped at 4096. It
@@ -52,7 +54,8 @@ The target's `TERM` is the value of `term` when its allowlist entry carries
 
 ### Arguments
 
-`argc` is a decimal count from 1 to 1024, followed by that many netstrings.
+`argc` is a decimal count from 1 to 1024, without leading zeros, followed by
+that many netstrings.
 `argv[0]` names the command, which the allowlist rules then resolve.
 
 ### Limits

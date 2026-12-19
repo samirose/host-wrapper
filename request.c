@@ -87,8 +87,9 @@ static long parse_netstring_length(ParserContext *ctx) {
 }
 
 /**
- * Reads a netstring's len bytes of data and the comma after them. Returns the
- * data, malloc'd and NUL-terminated, or NULL having reported why.
+ * Reads a netstring's len bytes of data, none of them NUL, and the comma after
+ * them. Returns the data, malloc'd and NUL-terminated, or NULL having reported
+ * why.
  */
 static char* parse_netstring_data(ParserContext *ctx, size_t len) {
     char *data = malloc(len + 1);
@@ -101,6 +102,12 @@ static char* parse_netstring_data(ParserContext *ctx, size_t len) {
         int c = get_next_byte(ctx);
         if (c < 0) {
             log_error("Error: Unexpected EOF or error in netstring data\n");
+            free(data);
+            return NULL;
+        }
+        // A C string would end here, hiding the bytes after it.
+        if (c == '\0') {
+            log_error("Error: Netstring contains a NUL byte\n");
             free(data);
             return NULL;
         }
@@ -117,30 +124,32 @@ static char* parse_netstring_data(ParserContext *ctx, size_t len) {
 }
 
 /**
- * Returns the next netstring's data, malloc'd and NUL-terminated, with its
- * length in *out_len. Returns NULL having reported why.
+ * Returns the next netstring's data, malloc'd and NUL-terminated, or NULL
+ * having reported why.
  */
-static char* parse_netstring(ParserContext *ctx, size_t *out_len) {
+static char* parse_netstring(ParserContext *ctx) {
     long len = parse_netstring_length(ctx);
     if (len == -1) return NULL;
-    char *data = parse_netstring_data(ctx, (size_t)len);
-    if (data && out_len) *out_len = (size_t)len;
-    return data;
+    return parse_netstring_data(ctx, (size_t)len);
 }
 
 /**
- * Parses a terminal dimension: decimal digits without a leading zero, 1 to
- * MAX_DIMENSION. Returns the value, or -1.
+ * Parses decimal digits without a leading zero, 1 to max, which is at most
+ * INT_MAX / 10 - 1. Returns the value, or -1.
  */
-static int parse_dimension(const char *value) {
+static int parse_positive(const char *value, int max) {
     int n = 0;
     if (*value == '\0' || *value == '0') return -1;
     for (const char *p = value; *p; p++) {
         if (!isdigit((unsigned char)*p)) return -1;
         n = n * 10 + (*p - '0');
-        if (n > MAX_DIMENSION) return -1;
+        if (n > max) return -1;
     }
     return n;
+}
+
+static int parse_dimension(const char *value) {
+    return parse_positive(value, MAX_DIMENSION);
 }
 
 /**
@@ -152,14 +161,12 @@ static int parse_tty(const char *value) {
 }
 
 /**
- * Applies one key=value header option of len bytes to term, recording its key
- * in seen. Returns 0, or -1 on failure, having reported why.
+ * Applies one key=value header option to term, recording its key in seen.
+ * Returns 0, or -1 on failure, having reported why.
  */
-static int apply_option(char *option, size_t len, Terminal *term,
-                        unsigned *seen) {
-    // An embedded NUL would let "cols=80\0junk" read as "cols=80".
+static int apply_option(char *option, Terminal *term, unsigned *seen) {
     char *value = strchr(option, '=');
-    if (strlen(option) != len || !value) {
+    if (!value) {
         log_error("Error: Malformed header option\n");
         return -1;
     }
@@ -212,7 +219,7 @@ static int parse_header(ParserContext *ctx, Terminal *term) {
     term->rows = 24;
     term->name[0] = '\0';
 
-    char *magic = parse_netstring(ctx, NULL);
+    char *magic = parse_netstring(ctx);
     if (!magic) return -1;
     int matches = strcmp(magic, PROTOCOL_MAGIC) == 0;
     free(magic);
@@ -223,15 +230,14 @@ static int parse_header(ParserContext *ctx, Terminal *term) {
 
     unsigned seen = 0;
     for (;;) {
-        size_t len;
-        char *option = parse_netstring(ctx, &len);
+        char *option = parse_netstring(ctx);
         if (!option) return -1;
-        if (len == 0) {
+        if (*option == '\0') {
             free(option);
             return 0;
         }
 
-        int applied = apply_option(option, len, term, &seen);
+        int applied = apply_option(option, term, &seen);
         free(option);
         if (applied == -1) return -1;
     }
@@ -254,22 +260,12 @@ static char** parse_target_args(ParserContext *ctx, int *out_argc) {
     char **target_argv = NULL;
     int target_argc = 0;
 
-    size_t dummy_len;
-    argc_str = parse_netstring(ctx, &dummy_len);
+    argc_str = parse_netstring(ctx);
     if (!argc_str) return NULL;
 
-    char *endptr;
-    errno = 0;
-    long target_argc_long = strtol(argc_str, &endptr, 10);
-
-    if (errno == ERANGE || endptr == argc_str || *endptr != '\0') {
-        log_error("Error: Invalid target argc format\n");
-        goto cleanup;
-    }
-
-    target_argc = (int)target_argc_long;
-    if (target_argc <= 0 || target_argc > MAX_ARGS) {
-        log_error("Error: Invalid target argc (%d)\n", target_argc);
+    target_argc = parse_positive(argc_str, MAX_ARGS);
+    if (target_argc == -1) {
+        log_error("Error: Invalid target argc (%s)\n", argc_str);
         goto cleanup;
     }
 

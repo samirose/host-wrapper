@@ -218,10 +218,20 @@ run_test_exit "Unknown tty bit" 125 "Error: Invalid header option 'tty=8'" "3:HW
 run_test_exit "Missing option terminator" 125 "Error: Malformed header option" "3:HW1,7:cols=80,$UNAME_ARGV" "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 run_test "Header without options" "$UNAME_OUT" "3:HW1,0:,$UNAME_ARGV" "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
+# refuses_nul <name> <printf format> <printf args...>
 # The runners pass stdin through printf '%s', which cannot carry a NUL.
-printf "3:HW1,8:cols=8\\0000,0:,%s" "$UNAME_ARGV" |
-    "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST" >"$CAPTURE_OUT" 2>"$CAPTURE_ERR"
-assert_equals "NUL inside a header option" "$?:$(cat "$CAPTURE_ERR")" "125:Error: Malformed header option"
+refuses_nul() {
+    _name="$1"
+    _format="$2"
+    shift 2
+    printf "$_format" "$@" |
+        "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST" >"$CAPTURE_OUT" 2>"$CAPTURE_ERR"
+    assert_equals "$_name" "$?:$(cat "$CAPTURE_ERR")" "125:Error: Netstring contains a NUL byte"
+}
+refuses_nul "NUL inside the magic" '5:HW1\000x,0:,%s' "$UNAME_ARGV"
+refuses_nul "NUL inside a header option" '3:HW1,8:cols=8\0000,0:,%s' "$UNAME_ARGV"
+refuses_nul "NUL inside argc" '3:HW1,0:,3:1\000x,%s' "${#UNAME_BIN}:$UNAME_BIN,"
+refuses_nul "NUL inside an argument" '3:HW1,0:,1:1,%d:%s\000x,' "$((${#UNAME_BIN} + 2))" "$UNAME_BIN"
 
 # The command finishes while stdin is still open and idle.
 FIFO="./test_fifo"
@@ -271,6 +281,13 @@ run_test_exit "SIGPIPE resilience" 125 "" "" "$LOCAL_HOST_PROXY" "$LS_BIN" $ARGS
 run_test_exit "Invalid argc (0)" 125 "Error: Invalid target argc (0)" "${HEADER}1:0," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
 run_test_exit "Argc too large" 125 "Error: Invalid target argc (1025)" "${HEADER}4:1025," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+
+# 4294967297 is 1 in 32 bits.
+for bad_argc in 4294967297 +1 " 1" 01 -1 1x; do
+    run_test_exit "Invalid argc ($bad_argc)" 125 "Error: Invalid target argc ($bad_argc)" \
+        "${HEADER}${#bad_argc}:$bad_argc,${#UNAME_BIN}:$UNAME_BIN," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
+done
+run_test_exit "Empty argc" 125 "Error: Invalid target argc ()" "${HEADER}0:," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
 UNAME_PREFIX=${UNAME_BIN%??}
 run_test_exit "Allowlist prefix match" 126 "Error: Command '$UNAME_PREFIX' not in allowlist" "${HEADER}1:1,${#UNAME_PREFIX}:$UNAME_PREFIX," "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
