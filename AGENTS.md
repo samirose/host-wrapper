@@ -35,6 +35,25 @@ capture the two streams separately, so state which stream a message belongs on
 rather than reaching for `2>&1` — a message on the wrong stream is a defect the
 suite should see.
 
+### Fuzzing
+
+A commit that changes parsing code gets a fuzz run: `make fuzz`, or
+`make fuzz-proxy` for the response decoder. Its message reports the result,
+crashes and the corpus's `cov` and `ft`, and the commit leaves out the inputs
+the run added:
+
+    git checkout corpus corpus-proxy && git clean -fq corpus corpus-proxy
+
+A crash is fixed in the commit that finds it, together with a `test.sh`
+scenario reproducing it. Minimizing can drop the crashing input from the
+corpus; the scenario stays.
+
+The corpus is refreshed once, at the end of a series of commits: fuzz the final
+code, run `make fuzz-minimize` (or `make fuzz-proxy-minimize`), and commit the
+result on its own if the minimized `cov` or `ft` rose. Code commits then carry
+no corpus files, and a crash found later is bisected by replaying its input,
+`./host-wrapper-fuzzer <input>`, at each commit.
+
 ## Shell script portability
 
 The C is written to POSIX because the guest may be a scratch Alpine container.
