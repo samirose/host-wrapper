@@ -1,12 +1,13 @@
+// A request, then the path its command resolves to.
+#define WRAPPER_ARENA_SIZE (REQUEST_ARENA_SIZE + RESOLVED_COMMAND_SIZE(MAX_ARG_LEN))
+
 /**
- * Serves one request, allocated from arena, which holds REQUEST_ARENA_SIZE
+ * Serves one request, allocated from arena, which holds WRAPPER_ARENA_SIZE
  * bytes. Returns the target's exit status, or 125 or 126 having reported why.
  */
 static int run_wrapper(ParserContext *ctx, Arena arena,
                        const Allowlist *allowlist, const AuditLog *audit,
                        const char *workspace) {
-    int ret = EXIT_INTERNAL_ERROR;
-    char *exec_path = NULL;
     int target_argc = 0;
 
     Terminal term;
@@ -15,28 +16,25 @@ static int run_wrapper(ParserContext *ctx, Arena arena,
     if (!target_argv) return EXIT_INTERNAL_ERROR;
 
     const char *why;
-    exec_path = resolve_command(target_argv[0], workspace, &why);
+    char *exec_path = resolve_command(target_argv[0], workspace, &arena, &why);
     if (!exec_path) {
-        log_error("Error: Command '%s' %s\n", target_argv[0],
-                  why ? why : "cannot be resolved");
+        log_error("Error: Command '%s' %s\n", target_argv[0], why);
         (void)audit_log(audit, "DENIED ", target_argc, target_argv);
-        ret = EXIT_DENIED;
-        goto cleanup;
+        return EXIT_DENIED;
     }
 
     const AllowlistEntry *entry = find_entry(allowlist, exec_path);
     if (!entry) {
         log_error("Error: Command '%s' not in allowlist\n", target_argv[0]);
         (void)audit_log(audit, "DENIED ", target_argc, target_argv);
-        ret = EXIT_DENIED;
-        goto cleanup;
+        return EXIT_DENIED;
     }
 
     // The entry precedes the command, so a trail that cannot be written is
     // still a command that has not run.
     if (audit_log(audit, "ALLOWED", target_argc, target_argv) == -1) {
         log_error("Error: refusing to run a request that was not recorded\n");
-        goto cleanup;
+        return EXIT_INTERNAL_ERROR;
     }
 
 #ifndef FUZZING
@@ -44,26 +42,21 @@ static int run_wrapper(ParserContext *ctx, Arena arena,
     // paths relative to it.
     if (chdir(workspace) != 0) {
         log_error("chdir to %s: %s\n", workspace, strerror(errno));
-        goto cleanup;
+        return EXIT_INTERNAL_ERROR;
     }
 
     // Unset otherwise, so that the entry alone decides whether a target has one.
     if ((entry->has_term && term.name[0] ? setenv("TERM", term.name, 1)
                                          : unsetenv("TERM")) == -1) {
         log_error("TERM: %s\n", strerror(errno));
-        goto cleanup;
+        return EXIT_INTERNAL_ERROR;
     }
 
     unsigned on_pty = entry->has_pty ? term.tty & (TTY_STDOUT | TTY_STDERR) : 0;
-    ret = execute_command(exec_path, target_argv, term, entry->has_stdin,
-                          on_pty);
+    return execute_command(exec_path, target_argv, term, entry->has_stdin,
+                           on_pty);
 #else
-    (void)audit;
     (void)term;
-    ret = 0;
+    return 0;
 #endif
-
-cleanup:
-    free(exec_path);
-    return ret;
 }

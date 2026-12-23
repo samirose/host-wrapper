@@ -531,9 +531,10 @@ run_test_exit "Exec failure exits 127" 127 "execv: No such file or directory" ""
 assert_equals "Exec failure reported once" "$(grep -c 'execv:' "$CAPTURE_ERR")" "1"
 
 # A request whose arguments total 1 MiB plus $1 bytes, in netstrings of at most
-# $2 bytes, naming the missing tool so that one within the limit fails at exec.
+# $2 bytes, naming the command $3, by default the missing tool, so that one
+# within the limit fails at exec.
 total_args_request() {
-    awk -v hdr="$HEADER" -v cmd="$MISSING_BIN" -v extra="$1" -v max="$2" 'BEGIN {
+    awk -v hdr="$HEADER" -v cmd="${3:-$MISSING_BIN}" -v extra="$1" -v max="$2" 'BEGIN {
         chunk = "x"
         while (length(chunk) < 65536) chunk = chunk chunk
         fill = 1048576 - length(cmd) + extra
@@ -554,6 +555,10 @@ _run_test_base "Arguments up to the total limit" 127 out "2execv: No such file o
 _run_test_base "Arguments up to the total and count limits" 127 out "2execv: No such file or directory" "" \
     "$SH_BIN" -c 'exec "$@" < "$0"' ./args-at-both-limits "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 assert_contains "The request at both limits has 1024 arguments" "$(head -c 60 ./args-at-both-limits)" "${HEADER}4:1024,"
+# The longest relative command, the rest of the total in the other 1023.
+LONGEST_COMMAND=$(awk 'BEGIN { s = "x/"; while (length(s) < 65536) s = s "y"; print s }')
+total_args_request 0 961 "$LONGEST_COMMAND" > ./longest-command-at-both-limits
+assert_contains "The longest command's request has 1024 arguments" "$(head -c 60 ./longest-command-at-both-limits)" "${HEADER}4:1024,"
 run_test_exit "Arguments over the total limit" 125 "Error: Arguments too long (over 1048576 bytes in total)" "" \
     "$SH_BIN" -c 'exec "$@" < "$0"' ./args-over-limit "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" "$ALLOWLIST"
 
@@ -740,6 +745,26 @@ run_test_exit "Allowlist line over the limit refused" 125 \
 awk -v cmd="$UNAME_BIN" 'BEGIN { for (i = 0; i < 256; i++) print cmd }' > ./full_allowlist
 run_test "Allowlist entries up to the limit" "./full_allowlist: 256 entries, no problems found" "" \
     "$LOCAL_HOST_WRAPPER" --check ./full_allowlist
+# A workspace PATH_MAX - 2 bytes deep, the deepest macOS's realpath accepts,
+# holding an allowlist at both limits: every entry the longest line, a relative
+# command. Every path it resolves is then as long as it can be.
+DEEPEST_DIR=$(pwd -P)
+_room=$((SYS_MAX - 2 - ${#DEEPEST_DIR}))
+while [ "$_room" -gt 0 ]; do
+    _n=$((_room > 201 ? 200 : _room - 1))
+    [ $((_room - _n - 1)) -eq 1 ] && _n=$((_n - 1))
+    DEEPEST_DIR="$DEEPEST_DIR/$(printf "%${_n}s" '' | tr ' ' 'd')"
+    _room=$((_room - _n - 1))
+done
+mkdir -p "$DEEPEST_DIR"
+_canonical=$(cd "$DEEPEST_DIR" && pwd -P)
+assert_equals "The deepest workspace is PATH_MAX - 2 bytes" "${#_canonical}" "$((SYS_MAX - 2))"
+(cd "$DEEPEST_DIR" && awk 'BEGIN { s = "x/"; while (length(s) < 8192) s = s "y"; for (i = 0; i < 256; i++) print s }' > ./allowlist)
+run_test "Allowlist at both limits" "./allowlist: 256 entries, no problems found" "" \
+    "$SH_BIN" -c 'cd "$0" && exec "$@"' "$DEEPEST_DIR" "$TEST_DIR/host-wrapper" --check ./allowlist
+run_test_exit "Longest command against an allowlist at both limits" 126 "not in allowlist" "" \
+    "$SH_BIN" -c 'request=$1; shift; cd "$0" && exec "$@" < "$request"' "$DEEPEST_DIR" \
+    "$TEST_DIR/longest-command-at-both-limits" "$TEST_DIR/host-wrapper" -l "$TEST_DIR/audit.log" ./allowlist
 cp ./full_allowlist ./overfull_allowlist
 echo "$UNAME_BIN" >> ./overfull_allowlist
 run_test_exit "Allowlist entries over the limit refused" 125 \

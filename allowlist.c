@@ -3,11 +3,10 @@
  * absolutely, or relative to the allowlist directory, which is where the
  * target runs.
  *
- * Returns a malloc'd path, or NULL with *why set to the reason, or with *why
- * NULL when out of memory.
+ * Returns the path, allocated from arena, or NULL with *why set to the reason.
  */
-static char* resolve_command(const char *path, const char *workspace, const char **why) {
-    *why = NULL;
+static char* resolve_command(const char *path, const char *workspace,
+                             Arena *arena, const char **why) {
     if (!path || !*path) {
         *why = "is empty";
         return NULL;
@@ -24,7 +23,10 @@ static char* resolve_command(const char *path, const char *workspace, const char
         }
     }
 
-    if (path[0] == '/') return strdup(path);
+    if (path[0] == '/') {
+        size_t len = strlen(path);
+        return memcpy(new(arena, len + 1, char), path, len);
+    }
 
     if (!strchr(path, '/')) {
         *why = "has no directory; write it absolutely,"
@@ -39,11 +41,13 @@ static char* resolve_command(const char *path, const char *workspace, const char
     }
 
     size_t len = strlen(workspace) + 1 + strlen(path) + 1;
-    char *resolved = malloc(len);
-    if (!resolved) return NULL;
+    char *resolved = new(arena, len, char);
     snprintf(resolved, len, "%s/%s", workspace, path);
     return resolved;
 }
+
+// The most resolve_command allocates for a command of len bytes.
+#define RESOLVED_COMMAND_SIZE(len) (PATH_MAX + 1 + (len) + ARENA_OVERHEAD)
 
 // Twice Linux's PATH_MAX: the longest path, then its options and a comment.
 #define MAX_ALLOWLIST_LINE 8192
@@ -55,6 +59,14 @@ typedef struct {
     int has_pty;
     int has_term;
 } AllowlistEntry;
+
+// The most reading an allowlist allocates: its directory, the line being read,
+// the entries and the path each resolves to.
+#define ALLOWLIST_ARENA_SIZE \
+    (PATH_MAX + ARENA_OVERHEAD \
+     + MAX_ALLOWLIST_LINE + 1 + ARENA_OVERHEAD \
+     + MAX_ALLOWLIST_ENTRIES * sizeof(AllowlistEntry) + ARENA_OVERHEAD \
+     + MAX_ALLOWLIST_ENTRIES * RESOLVED_COMMAND_SIZE(MAX_ALLOWLIST_LINE))
 
 /**
  * Reduces one allowlist line, in place, to the command it names, and sets the
@@ -112,43 +124,53 @@ typedef struct {
     size_t count;
 } Allowlist;
 
-static void free_allowlist(Allowlist *list) {
-    for (size_t i = 0; i < list->count; i++) free(list->entries[i].path);
-    free(list->entries);
-    list->entries = NULL;
-    list->count = 0;
+/**
+ * Reads the next line of fp into buf, without its newline, storing no more
+ * than buf.len bytes of it. Returns 0 with the line's whole length in *len,
+ * which exceeds buf.len when the line did not fit, or -1 at end of file.
+ */
+static int read_line(FILE *fp, Str buf, size_t *len) {
+    int c = getc(fp);
+    if (c == EOF) return -1;
+    size_t n = 0;
+    for (; c != EOF && c != '\n'; c = getc(fp)) {
+        if (n < buf.len) buf.data[n] = (char)c;
+        n++;
+    }
+    *len = n;
+    return 0;
 }
 
 /**
- * Reads the allowlist from fp into list, each entry's command resolved.
+ * Reads the allowlist from fp into list, allocated from arena, each entry's
+ * command resolved.
  *
  * Returns 0, or -1 with list empty, having reported every entry the wrapper
- * cannot enforce as written, or having run out of memory.
+ * cannot enforce as written.
  */
 static int load_allowlist(FILE *fp, const char *path, const char *workspace,
-                          Allowlist *list) {
-    char *line = NULL;
-    size_t linecap = 0;
-    size_t capacity = 0;
+                          Arena *arena, Allowlist *list) {
+    Str line = { new(arena, MAX_ALLOWLIST_LINE + 1, char), MAX_ALLOWLIST_LINE + 1 };
+    AllowlistEntry *entries = new(arena, MAX_ALLOWLIST_ENTRIES, AllowlistEntry);
+    size_t count = 0;
     int lineno = 0;
     int bad = 0;
 
-    list->entries = NULL;
-    list->count = 0;
+    *list = (Allowlist){ 0 };
 
-    ssize_t n;
-    while ((n = getline(&line, &linecap, fp)) > 0) {
+    size_t len;
+    while (read_line(fp, line, &len) == 0) {
         AllowlistEntry entry;
         const char *bad_option;
         lineno++;
-        if (line[n - 1] == '\n') n--;
-        if (n > MAX_ALLOWLIST_LINE) {
+        if (len > MAX_ALLOWLIST_LINE) {
             log_error("Error: %s:%d: line longer than %d bytes\n", path, lineno,
                       MAX_ALLOWLIST_LINE);
             bad = 1;
             continue;
         }
-        char *cmd_token = allowlist_entry(line, &entry, &bad_option);
+        line.data[len] = '\0';
+        char *cmd_token = allowlist_entry(line.data, &entry, &bad_option);
         if (!cmd_token) continue;
 
         if (bad_option) {
@@ -157,48 +179,31 @@ static int load_allowlist(FILE *fp, const char *path, const char *workspace,
             bad = 1;
         }
 
+        // Kept only once it is stored, so that the lines past a refusal, which
+        // are still checked, allocate nothing.
+        Arena scratch = *arena;
         const char *why;
-        char *resolved = resolve_command(cmd_token, workspace, &why);
+        char *resolved = resolve_command(cmd_token, workspace, &scratch, &why);
         if (!resolved) {
-            log_error("Error: %s:%d: '%s' %s\n", path, lineno, cmd_token,
-                      why ? why : "cannot be resolved");
+            log_error("Error: %s:%d: '%s' %s\n", path, lineno, cmd_token, why);
             bad = 1;
             continue;
         }
-        if (bad) {
-            free(resolved);
-            continue;
-        }
+        if (bad) continue;
 
-        if (list->count == MAX_ALLOWLIST_ENTRIES) {
+        if (count == MAX_ALLOWLIST_ENTRIES) {
             log_error("Error: %s:%d: more than %d entries\n", path, lineno,
                       MAX_ALLOWLIST_ENTRIES);
-            free(resolved);
             bad = 1;
             continue;
         }
-        if (list->count == capacity) {
-            size_t grown = capacity ? capacity * 2 : 16;
-            AllowlistEntry *entries = realloc(list->entries,
-                                              grown * sizeof(*entries));
-            if (!entries) {
-                log_error("realloc: %s\n", strerror(errno));
-                free(resolved);
-                bad = 1;
-                break;
-            }
-            list->entries = entries;
-            capacity = grown;
-        }
+        *arena = scratch;
         entry.path = resolved;
-        list->entries[list->count++] = entry;
+        entries[count++] = entry;
     }
 
-    free(line);
-    if (bad) {
-        free_allowlist(list);
-        return -1;
-    }
+    if (bad) return -1;
+    *list = (Allowlist){ entries, count };
     return 0;
 }
 
@@ -213,24 +218,40 @@ static const AllowlistEntry* find_entry(const Allowlist *list, const char *cmd) 
 }
 
 /**
- * Returns the directory holding the allowlist, canonical and malloc'd, or NULL
- * having reported why. Canonical, so that how the forced command spells the
- * allowlist path does not change what a relative entry resolves to.
+ * Returns the directory holding the allowlist, canonical and allocated from
+ * arena, or NULL having reported why. Canonical, so that how the forced command
+ * spells the allowlist path does not change what a relative entry resolves to.
  */
-static char* workspace_dir(const char *allowlist_path) {
-    char *path_copy = strdup(allowlist_path);
-    if (!path_copy) {
-        log_error("strdup: %s\n", strerror(errno));
+static char* workspace_dir(const char *allowlist_path, Arena *arena) {
+    size_t len = strlen(allowlist_path);
+    if (len >= PATH_MAX) {
+        log_error("allowlist path: %s\n", strerror(ENAMETOOLONG));
         return NULL;
     }
 
-    char resolved[PATH_MAX];
-    char *workspace = NULL;
-    if (realpath(dirname(path_copy), resolved)) {
-        workspace = strdup(resolved);
+    char *workspace = new(arena, PATH_MAX, char);
+    Arena scratch = *arena;
+    char *path_copy = memcpy(new(&scratch, len + 1, char), allowlist_path, len);
+    if (!realpath(dirname(path_copy), workspace)) {
+        log_error("allowlist directory: %s\n", strerror(errno));
+        return NULL;
     }
-
-    free(path_copy);
-    if (!workspace) log_error("allowlist directory: %s\n", strerror(errno));
     return workspace;
+}
+
+/**
+ * Reads the allowlist at path into list, and its directory into *workspace,
+ * both allocated from arena. Returns 0, or -1 having reported why.
+ */
+static int read_allowlist(const char *path, Arena *arena, Allowlist *list,
+                          char **workspace) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        log_error("fopen allowlist: %s\n", strerror(errno));
+        return -1;
+    }
+    *workspace = workspace_dir(path, arena);
+    int loaded = *workspace ? load_allowlist(fp, path, *workspace, arena, list) : -1;
+    fclose(fp);
+    return loaded;
 }

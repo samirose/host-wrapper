@@ -37,9 +37,10 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     (void)argc; (void)argv;
     audit.fd = open("/dev/null", O_WRONLY);
     if (audit.fd == -1) abort();
-    char *arena_mem = malloc(REQUEST_ARENA_SIZE);
+    size_t size = ALLOWLIST_ARENA_SIZE + WRAPPER_ARENA_SIZE;
+    char *arena_mem = malloc(size);
     if (!arena_mem) abort();
-    arena = arena_new(arena_mem, REQUEST_ARENA_SIZE);
+    arena = arena_new(arena_mem, size);
     return 0;
 }
 
@@ -59,13 +60,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
 
     // A list main would refuse to start on still lets the request half be
     // fuzzed, against the default list.
-    Allowlist loaded = { .entries = NULL, .count = 0 };
+    Arena scratch = arena;
+    Allowlist loaded;
     const Allowlist *allowlist = &default_allowlist;
     FILE *allowlist_fp = allowlist_size > 0
         ? fmemopen((void *)allowlist_data, allowlist_size, "r")
         : NULL;
     if (allowlist_fp) {
-        if (load_allowlist(allowlist_fp, "fuzz", "/dummy/path", &loaded) == 0) {
+        if (load_allowlist(allowlist_fp, "fuzz", "/dummy/path", &scratch,
+                           &loaded) == 0) {
             allowlist = &loaded;
         }
         fclose(allowlist_fp);
@@ -78,8 +81,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
         .pos = 0
     };
 
-    run_wrapper(&ctx, arena, allowlist, &audit, "/dummy/path");
-
-    free_allowlist(&loaded);
+    run_wrapper(&ctx, scratch, allowlist, &audit, "/dummy/path");
     return 0;
 }

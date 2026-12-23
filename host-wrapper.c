@@ -60,34 +60,71 @@
  * will start on, or 125 for one it will refuse.
  */
 static int check_allowlist(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
-        log_error("fopen allowlist: %s\n", strerror(errno));
+    char *mem = malloc(ALLOWLIST_ARENA_SIZE);
+    if (!mem) {
+        log_error("malloc: %s\n", strerror(errno));
         return EXIT_INTERNAL_ERROR;
     }
-
-    char *workspace = workspace_dir(path);
-    if (!workspace) {
-        fclose(fp);
-        return EXIT_INTERNAL_ERROR;
-    }
+    Arena arena = arena_new(mem, ALLOWLIST_ARENA_SIZE);
 
     Allowlist allowlist;
-    int loaded = load_allowlist(fp, path, workspace, &allowlist);
-    free(workspace);
-    fclose(fp);
-    if (loaded == -1) return EXIT_INTERNAL_ERROR;
-
-    printf("%s: %zu entr%s, no problems found\n", path, allowlist.count,
-           allowlist.count == 1 ? "y" : "ies");
-    free_allowlist(&allowlist);
-    return 0;
+    char *workspace;
+    int loaded = read_allowlist(path, &arena, &allowlist, &workspace);
+    if (loaded == 0) {
+        printf("%s: %zu entr%s, no problems found\n", path, allowlist.count,
+               allowlist.count == 1 ? "y" : "ies");
+    }
+    free(mem);
+    return loaded == 0 ? 0 : EXIT_INTERNAL_ERROR;
 }
 
 static void usage(const char *program) {
     fprintf(stderr, "Usage: %s [-l audit_log_path] [-n label] <allowlist_path>\n"
                     "       %s --check <allowlist_path>\n",
             program, program);
+}
+
+// The allowlist for the life of the process, the audit log's default path,
+// then one request.
+#define SERVE_ARENA_SIZE \
+    (ALLOWLIST_ARENA_SIZE + PATH_MAX + ARENA_OVERHEAD + WRAPPER_ARENA_SIZE)
+
+/**
+ * Serves one request against the allowlist at allowlist_path, allocating from
+ * arena, which holds SERVE_ARENA_SIZE bytes. Returns the target's exit status,
+ * or 125 or 126 having reported why.
+ */
+static int serve_allowlist(Arena arena, const char *allowlist_path,
+                           const char *log_path, const char *label) {
+    Allowlist allowlist;
+    char *workspace;
+    if (read_allowlist(allowlist_path, &arena, &allowlist, &workspace) == -1) {
+        return EXIT_INTERNAL_ERROR;
+    }
+
+    // Opened here, before the target's working directory is entered, so that
+    // the trail can live somewhere the target has no way to reach.
+    if (!log_path) {
+        char *default_path = new(&arena, PATH_MAX, char);
+        if (default_audit_path(default_path, PATH_MAX) == -1) {
+            return EXIT_INTERNAL_ERROR;
+        }
+        log_path = default_path;
+    }
+
+    int audit_fd = audit_open(log_path);
+    if (audit_fd == -1) return EXIT_INTERNAL_ERROR;
+
+    ParserContext ctx = { .fd = STDIN_FILENO, .buf = NULL, .size = 0, .pos = 0 };
+    // Settled before a request is read: the trail says which key the host is
+    // serving and which peer asked, neither of which the guest chooses.
+    char client[128];
+    audit_client(client, sizeof(client));
+    AuditLog audit = { .fd = audit_fd, .label = label, .client = client };
+
+    int ret = run_wrapper(&ctx, arena, &allowlist, &audit, workspace);
+    close(audit_fd);
+    return ret;
 }
 
 static int serve(int argc, char *argv[]) {
@@ -109,69 +146,15 @@ static int serve(int argc, char *argv[]) {
         usage(argv[0]);
         return EXIT_INTERNAL_ERROR;
     }
-    const char *allowlist_path = argv[optind];
 
-    FILE *fp = fopen(allowlist_path, "r");
-    if (!fp) {
-        log_error("fopen allowlist: %s\n", strerror(errno));
-        return EXIT_INTERNAL_ERROR;
-    }
-
-    char *workspace = workspace_dir(allowlist_path);
-    if (!workspace) {
-        fclose(fp);
-        return EXIT_INTERNAL_ERROR;
-    }
-
-    Allowlist allowlist;
-    int loaded = load_allowlist(fp, allowlist_path, workspace, &allowlist);
-    fclose(fp);
-    if (loaded == -1) {
-        free(workspace);
-        return EXIT_INTERNAL_ERROR;
-    }
-
-    // Opened here, before the target's working directory is entered, so that
-    // the trail can live somewhere the target has no way to reach.
-    char default_path[PATH_MAX];
-    if (!log_path) {
-        if (default_audit_path(default_path, sizeof(default_path)) == -1) {
-            free_allowlist(&allowlist);
-            free(workspace);
-            return EXIT_INTERNAL_ERROR;
-        }
-        log_path = default_path;
-    }
-
-    int audit_fd = audit_open(log_path);
-    if (audit_fd == -1) {
-        free_allowlist(&allowlist);
-        free(workspace);
-        return EXIT_INTERNAL_ERROR;
-    }
-
-    char *arena_mem = malloc(REQUEST_ARENA_SIZE);
-    if (!arena_mem) {
+    char *mem = malloc(SERVE_ARENA_SIZE);
+    if (!mem) {
         log_error("malloc: %s\n", strerror(errno));
-        close(audit_fd);
-        free_allowlist(&allowlist);
-        free(workspace);
         return EXIT_INTERNAL_ERROR;
     }
-
-    ParserContext ctx = { .fd = STDIN_FILENO, .buf = NULL, .size = 0, .pos = 0 };
-    // Settled before a request is read: the trail says which key the host is
-    // serving and which peer asked, neither of which the guest chooses.
-    char client[128];
-    audit_client(client, sizeof(client));
-    AuditLog audit = { .fd = audit_fd, .label = label, .client = client };
-
-    Arena arena = arena_new(arena_mem, REQUEST_ARENA_SIZE);
-    int ret = run_wrapper(&ctx, arena, &allowlist, &audit, workspace);
-    free(arena_mem);
-    close(audit_fd);
-    free_allowlist(&allowlist);
-    free(workspace);
+    Arena arena = arena_new(mem, SERVE_ARENA_SIZE);
+    int ret = serve_allowlist(arena, argv[optind], log_path, label);
+    free(mem);
     return ret;
 }
 
