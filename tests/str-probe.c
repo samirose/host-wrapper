@@ -34,6 +34,18 @@ int main(int argc, char *argv[]) {
         check(cut_is(str_cut(S("=ab"), '='), empty, S("ab"), 1));
         check(cut_is(str_cut(S("ab="), '='), S("ab"), empty, 1));
         check(cut_is(str_cut(S("a=b=c"), '='), S("a"), S("b=c"), 1));
+    } else if (strcmp(mode, "token") == 0) {
+        Str blanks = S(" \t");
+        Str s = empty;
+        check(str_token(&s, blanks).len == 0 && s.len == 0);
+        s = S(" \t ");
+        check(str_token(&s, blanks).len == 0 && s.len == 0);
+        s = S("a");
+        check(str_equal(str_token(&s, blanks), S("a")) && s.len == 0);
+        s = S("\t ab  c\t");
+        check(str_equal(str_token(&s, blanks), S("ab")) && str_equal(s, S("  c\t")));
+        check(str_equal(str_token(&s, blanks), S("c")) && str_equal(s, S("\t")));
+        check(str_token(&s, blanks).len == 0 && s.len == 0);
     } else if (strcmp(mode, "copy") == 0) {
         check(str_copy(empty, empty).len == 0);
         Str copy = str_copy(dst, empty);

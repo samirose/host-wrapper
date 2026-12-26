@@ -71,59 +71,41 @@ typedef struct {
 // the entries and the path each resolves to.
 #define ALLOWLIST_ARENA_SIZE \
     (PATH_MAX + ARENA_OVERHEAD \
-     + MAX_ALLOWLIST_LINE + 1 + ARENA_OVERHEAD \
+     + MAX_ALLOWLIST_LINE + ARENA_OVERHEAD \
      + MAX_ALLOWLIST_ENTRIES * sizeof(AllowlistEntry) + ARENA_OVERHEAD \
      + MAX_ALLOWLIST_ENTRIES * RESOLVED_COMMAND_SIZE(MAX_ALLOWLIST_LINE))
 
 /**
- * Reduces one allowlist line, in place, to the command it names, and sets the
- * options on entry, leaving its path alone. Returns an empty Str for a blank or
- * comment-only line.
+ * Parses one allowlist line, without its newline, into the command it names,
+ * and sets the options on entry, leaving its path alone. Returns an empty Str
+ * for a blank or comment-only line.
  *
  * *bad_option is the first token that is not an option this wrapper knows, or
  * an empty Str. Both point into line.
  */
-static Str allowlist_entry(char *line, AllowlistEntry *entry, Str *bad_option) {
+static Str allowlist_entry(Str line, AllowlistEntry *entry, Str *bad_option) {
+    Str blanks = S(" \t");
     entry->has_stdin = 0;
     entry->has_pty = 0;
     entry->has_term = 0;
     *bad_option = (Str){ 0 };
 
-    line[strcspn(line, "\r\n")] = 0;
+    line = str_cut(line, '\r').head;
+    line = str_cut(line, '#').head;
+    Str command = str_token(&line, blanks);
 
-    char *p = line;
-    while (isspace(*p)) p++;
-
-    char *comment = strchr(p, '#');
-    if (comment) {
-        *comment = '\0';
-    }
-
-    if (*p == '\0') return (Str){ 0 };
-
-    char *end = p + strlen(p) - 1;
-    while (end > p && isspace(*end)) {
-        *end = '\0';
-        end--;
-    }
-
-    char *saveptr;
-    char *cmd_token = strtok_r(p, " \t\r\n", &saveptr);
-    if (!cmd_token) return (Str){ 0 };
-
-    char *token;
-    while ((token = strtok_r(NULL, " \t\r\n", &saveptr)) != NULL) {
-        if (strcmp(token, "+stdin") == 0) {
+    for (Str token; (token = str_token(&line, blanks)).len;) {
+        if (str_equal(token, S("+stdin"))) {
             entry->has_stdin = 1;
-        } else if (strcmp(token, "+pty") == 0) {
+        } else if (str_equal(token, S("+pty"))) {
             entry->has_pty = 1;
-        } else if (strcmp(token, "+term") == 0) {
+        } else if (str_equal(token, S("+term"))) {
             entry->has_term = 1;
         } else if (!bad_option->len) {
-            *bad_option = (Str){ token, strlen(token) };
+            *bad_option = token;
         }
     }
-    return (Str){ cmd_token, strlen(cmd_token) };
+    return command;
 }
 
 typedef struct {
@@ -157,7 +139,7 @@ static int read_line(FILE *fp, Str buf, size_t *len) {
  */
 static int load_allowlist(FILE *fp, Str path, Str workspace,
                           Arena *arena, Allowlist *list) {
-    Str line = { new(arena, MAX_ALLOWLIST_LINE + 1, char), MAX_ALLOWLIST_LINE + 1 };
+    Str buf = { new(arena, MAX_ALLOWLIST_LINE, char), MAX_ALLOWLIST_LINE };
     AllowlistEntry *entries = new(arena, MAX_ALLOWLIST_ENTRIES, AllowlistEntry);
     size_t count = 0;
     int lineno = 0;
@@ -166,7 +148,7 @@ static int load_allowlist(FILE *fp, Str path, Str workspace,
     *list = (Allowlist){ 0 };
 
     size_t len;
-    while (read_line(fp, line, &len) == 0) {
+    while (read_line(fp, buf, &len) == 0) {
         AllowlistEntry entry;
         Str bad_option;
         lineno++;
@@ -176,8 +158,7 @@ static int load_allowlist(FILE *fp, Str path, Str workspace,
             bad = 1;
             continue;
         }
-        line.data[len] = '\0';
-        Str command = allowlist_entry(line.data, &entry, &bad_option);
+        Str command = allowlist_entry((Str){ buf.data, len }, &entry, &bad_option);
         if (!command.len) continue;
 
         if (bad_option.len) {

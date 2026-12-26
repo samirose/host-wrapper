@@ -186,6 +186,7 @@ run_test_exit "An exhausted arena aborts" 134 "" "" ./arena-probe exhaust
 
 run_test "Str equality, empty strings included" "ok" "" ./str-probe equal
 run_test "Str cut at the edges and without a separator" "ok" "" ./str-probe cut
+run_test "Str tokens between blanks, at the edges and none" "ok" "" ./str-probe token
 run_test "Str copy of an empty string and to the brim" "ok" "" ./str-probe copy
 run_test_exit "A Str copy that does not fit aborts" 134 "" "" ./str-probe overflow
 
@@ -771,6 +772,13 @@ run_test_exit "Allowlist entries over the limit refused" 125 \
     "Error: ./overfull_allowlist:257: more than 256 entries" \
     "${HEADER}1:1,${#UNAME_BIN}:$UNAME_BIN," \
     "$LOCAL_HOST_WRAPPER" -l "$AUDIT_LOG" ./overfull_allowlist
+
+# Every spelling the syntax allows; a token split in the wrong place reads as
+# an unknown option.
+printf '\n# a comment\n  \t\n\t%s\t+stdin  +pty# a comment\r\n%s +term\r\n %s #\n' \
+    "$WC_BIN" "$CAT_BIN" "$UNAME_BIN" > ./spelled_allowlist
+run_test "Allowlist blanks, comments and CRLF" "./spelled_allowlist: 3 entries, no problems found" "" \
+    "$LOCAL_HOST_WRAPPER" --check ./spelled_allowlist
 
 # --check: the same two refusals, with no request and no audit log.
 ENTRY_COUNT=$(grep -cE '^[[:space:]]*[^[:space:]#]' "$ALLOWLIST")

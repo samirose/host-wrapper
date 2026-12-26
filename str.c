@@ -47,3 +47,28 @@ static Str str_copy(Str dst, Str src) {
     if (src.len) memcpy(dst.data, src.data, src.len);
     return (Str){ dst.data, src.len };
 }
+
+/**
+ * Takes the first token off *s: skips the bytes of blanks, which must not be
+ * empty, and returns the run of other bytes after them. *s is left holding
+ * what follows the token. Returns an empty Str, with *s emptied, when *s
+ * holds only blanks.
+ */
+static Str str_token(Str *s, Str blanks) {
+    affirm(blanks.len);
+    size_t start = 0;
+    while (start < s->len && memchr(blanks.data, s->data[start], blanks.len)) {
+        start++;
+    }
+    if (start == s->len) {
+        *s = (Str){ 0 };
+        return (Str){ 0 };
+    }
+    size_t end = start;
+    while (end < s->len && !memchr(blanks.data, s->data[end], blanks.len)) {
+        end++;
+    }
+    Str token = { s->data + start, end - start };
+    *s = (Str){ s->data + end, s->len - end };
+    return token;
+}
