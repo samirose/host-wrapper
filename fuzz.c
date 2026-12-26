@@ -30,7 +30,9 @@ static AuditLog audit = { .fd = -1, .label = "fuzz", .client = "-" };
 static Arena arena;
 
 static char uname_path[] = "/usr/bin/uname";
-static AllowlistEntry uname_entry = { .path = uname_path };
+static AllowlistEntry uname_entry = {
+    .path = { uname_path, sizeof(uname_path) - 1 }
+};
 static const Allowlist default_allowlist = { .entries = &uname_entry, .count = 1 };
 
 int LLVMFuzzerInitialize(int *argc, char ***argv) {
@@ -67,7 +69,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
         ? fmemopen((void *)allowlist_data, allowlist_size, "r")
         : NULL;
     if (allowlist_fp) {
-        if (load_allowlist(allowlist_fp, "fuzz", "/dummy/path", &scratch,
+        if (load_allowlist(allowlist_fp, S("fuzz"), S("/dummy/path"), &scratch,
                            &loaded) == 0) {
             allowlist = &loaded;
         }
@@ -81,6 +83,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {
         .pos = 0
     };
 
-    run_wrapper(&ctx, scratch, allowlist, &audit, "/dummy/path");
+    run_wrapper(&ctx, scratch, allowlist, &audit, S("/dummy/path"));
     return 0;
 }

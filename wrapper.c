@@ -7,7 +7,7 @@
  */
 static int run_wrapper(ParserContext *ctx, Arena arena,
                        const Allowlist *allowlist, const AuditLog *audit,
-                       const char *workspace) {
+                       Str workspace) {
     int target_argc = 0;
 
     Terminal term;
@@ -15,10 +15,11 @@ static int run_wrapper(ParserContext *ctx, Arena arena,
     char **target_argv = parse_target_args(ctx, &arena, &target_argc);
     if (!target_argv) return EXIT_INTERNAL_ERROR;
 
-    const char *why;
-    char *exec_path = resolve_command(target_argv[0], workspace, &arena, &why);
-    if (!exec_path) {
-        log_error("Error: Command '%s' %s\n", target_argv[0], why);
+    Str why;
+    Str command = { target_argv[0], strlen(target_argv[0]) };
+    Str exec_path = resolve_command(command, workspace, &arena, &why);
+    if (!exec_path.len) {
+        log_error("Error: Command '%s' %.*s\n", target_argv[0], STR_ARGS(why));
         (void)audit_log(audit, "DENIED ", target_argc, target_argv);
         return EXIT_DENIED;
     }
@@ -40,8 +41,8 @@ static int run_wrapper(ParserContext *ctx, Arena arena,
 #ifndef FUZZING
     // The target runs in the allowlist directory, so its arguments can name
     // paths relative to it.
-    if (chdir(workspace) != 0) {
-        log_error("chdir to %s: %s\n", workspace, strerror(errno));
+    if (chdir(workspace.data) != 0) {
+        log_error("chdir to %.*s: %s\n", STR_ARGS(workspace), strerror(errno));
         return EXIT_INTERNAL_ERROR;
     }
 
@@ -53,7 +54,7 @@ static int run_wrapper(ParserContext *ctx, Arena arena,
     }
 
     unsigned on_pty = entry->has_pty ? term.tty & (TTY_STDOUT | TTY_STDERR) : 0;
-    return execute_command(exec_path, target_argv, term, entry->has_stdin,
+    return execute_command(exec_path.data, target_argv, term, entry->has_stdin,
                            on_pty);
 #else
     (void)term;

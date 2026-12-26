@@ -1,4 +1,5 @@
-// Bytes and their count, with no NUL after them. All-zero is the empty string.
+// Bytes and their count. A function that needs a NUL after them, to hand data
+// to C, says so. All-zero is the empty string.
 typedef struct {
     char *data;
     size_t len;

@@ -56,10 +56,10 @@
 #include "wrapper.c"
 
 /**
- * Reports on an allowlist, serving nothing. Returns 0 for a list the wrapper
- * will start on, or 125 for one it will refuse.
+ * Reports on the allowlist at path, which has a NUL after it, serving nothing.
+ * Returns 0 for a list the wrapper will start on, or 125 for one it will refuse.
  */
-static int check_allowlist(const char *path) {
+static int check_allowlist(Str path) {
     char *mem = malloc(ALLOWLIST_ARENA_SIZE);
     if (!mem) {
         log_error("malloc: %s\n", strerror(errno));
@@ -68,11 +68,11 @@ static int check_allowlist(const char *path) {
     Arena arena = arena_new(mem, ALLOWLIST_ARENA_SIZE);
 
     Allowlist allowlist;
-    char *workspace;
+    Str workspace;
     int loaded = read_allowlist(path, &arena, &allowlist, &workspace);
     if (loaded == 0) {
-        printf("%s: %zu entr%s, no problems found\n", path, allowlist.count,
-               allowlist.count == 1 ? "y" : "ies");
+        printf("%.*s: %zu entr%s, no problems found\n", STR_ARGS(path),
+               allowlist.count, allowlist.count == 1 ? "y" : "ies");
     }
     free(mem);
     return loaded == 0 ? 0 : EXIT_INTERNAL_ERROR;
@@ -90,14 +90,14 @@ static void usage(const char *program) {
     (ALLOWLIST_ARENA_SIZE + PATH_MAX + ARENA_OVERHEAD + WRAPPER_ARENA_SIZE)
 
 /**
- * Serves one request against the allowlist at allowlist_path, allocating from
- * arena, which holds SERVE_ARENA_SIZE bytes. Returns the target's exit status,
- * or 125 or 126 having reported why.
+ * Serves one request against the allowlist at allowlist_path, which has a NUL
+ * after it, allocating from arena, which holds SERVE_ARENA_SIZE bytes. Returns
+ * the target's exit status, or 125 or 126 having reported why.
  */
-static int serve_allowlist(Arena arena, const char *allowlist_path,
+static int serve_allowlist(Arena arena, Str allowlist_path,
                            const char *log_path, const char *label) {
     Allowlist allowlist;
-    char *workspace;
+    Str workspace;
     if (read_allowlist(allowlist_path, &arena, &allowlist, &workspace) == -1) {
         return EXIT_INTERNAL_ERROR;
     }
@@ -153,7 +153,8 @@ static int serve(int argc, char *argv[]) {
         return EXIT_INTERNAL_ERROR;
     }
     Arena arena = arena_new(mem, SERVE_ARENA_SIZE);
-    int ret = serve_allowlist(arena, argv[optind], log_path, label);
+    Str allowlist_path = { argv[optind], strlen(argv[optind]) };
+    int ret = serve_allowlist(arena, allowlist_path, log_path, label);
     free(mem);
     return ret;
 }
@@ -167,7 +168,7 @@ int main(int argc, char *argv[]) {
             usage(argv[0]);
             return EXIT_INTERNAL_ERROR;
         }
-        return check_allowlist(argv[2]);
+        return check_allowlist((Str){ argv[2], strlen(argv[2]) });
     }
 
     // Every outcome, refusals included, ends in a status frame, so a response
